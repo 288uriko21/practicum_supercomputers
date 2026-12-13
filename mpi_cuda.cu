@@ -11,10 +11,24 @@ int main(int argc, char **argv) {
     int count = 0;
     cudaError_t error = cudaGetDeviceCount(&count);
 
-    if (error == cudaSuccess) {
-        printf("Rank %d: visible GPUs = %d\n", rank, count);
-    } else {
+    int gpu = 0;
+    if (count > 1) gpu = rank;
+
+    char pci[32];
+
+    if (error == cudaSuccess && count > 0) {
+        error = cudaSetDevice(gpu);
+        if (error == cudaSuccess) {
+            error = cudaDeviceGetPCIBusId(pci, sizeof(pci), gpu);
+        }
+    }
+
+    if (error != cudaSuccess) {
         fprintf(stderr, "Rank %d: %s\n", rank, cudaGetErrorString(error));
+    } else if (count == 0) {
+        fprintf(stderr, "Rank %d: no GPU\n", rank);
+    } else {
+        printf("Rank %d: GPU %d, PCI %s\n", rank, gpu, pci);
     }
 
     MPI_Finalize();
