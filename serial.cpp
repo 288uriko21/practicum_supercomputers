@@ -1,6 +1,6 @@
 #include <iostream>
 #include <cmath>
-#include <sys/time.h>
+#include <time.h>
 #include <iomanip>
 
 using namespace std;
@@ -15,11 +15,13 @@ double r[801][1201];
 double z[801][1201];
 double p[801][1201];
 double A_p[801][1201];
+double multiply_time = 0;
+double dot_time = 0;
 
 double timer() {
-    timeval t;
-    gettimeofday(&t, 0);
-    return t.tv_sec + t.tv_usec / 1000000.0;
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec / 1000000000.0;
 }
 
 bool inside(double x, double y) {
@@ -28,6 +30,7 @@ bool inside(double x, double y) {
 }
 
 void multiply() {
+    double start = timer();
     for (int i = 1; i < M; ++i) {
         for (int j = 1; j < N; ++j) {
             A_p[i][j] = D[i][j] * p[i][j]
@@ -35,19 +38,23 @@ void multiply() {
                      - (p[i][j - 1] + p[i][j + 1]) / (h_2 * h_2);
         }
     }
+    multiply_time += timer() - start;
 }
 
 double dot(double u[][1201], double v[][1201]) {
+    double start = timer();
     double sum = 0;
     for (int i = 1; i < M; ++i) {
         for (int j = 1; j < N; ++j) {
             sum += u[i][j] * v[i][j];
         }
     }
+    dot_time += timer() - start;
     return sum * h_1 * h_2;
 }
 
 int main() {
+    double total_start = timer();
     cin >> M >> N;
 
     double A_1 = -3, B_1 = 3, A_2 = -3, B_2 = 3;
@@ -59,6 +66,7 @@ int main() {
     }
     double epsilon = h * h;
     double delta = 1e-8;
+    double grid_start = timer();
 
     for (int i = 1; i < M; ++i) 
         for (int j = 1; j < N; ++j) {
@@ -88,6 +96,7 @@ int main() {
 
 
     double start = timer();
+    double grid_time = start - grid_start;
     for (int i = 1; i < M; ++i) 
         for (int j = 1; j < N; ++j) {
             r[i][j] = B[i][j];
@@ -95,6 +104,11 @@ int main() {
             p[i][j] = z[i][j];
         }
 
+    double vectors_time = timer() - start;
+    double update_time = 0;
+    double direction_time = 0;
+    double rollback_time = 0;
+    double restart_time = 0;
     double rz = dot(r, z);
     double norm_delta_w = 0;  
     int iterations = 0;
@@ -107,6 +121,7 @@ int main() {
         double norm_delta_w_old = norm_delta_w;
         norm_delta_w = 0;
         double J_new = 0;
+        double step = timer();
         for (int i = 1; i < M; i++) 
             for (int j = 1; j < N; j++) {
                 w_old[i][j] = w[i][j];
@@ -118,17 +133,21 @@ int main() {
                 J_new += (B[i][j] + r[i][j]) * w[i][j];
             }
     
+        update_time += timer() - step;
         norm_delta_w = sqrt(norm_delta_w * h_1 * h_2);
         iterations++;
         J_new = -0.5 * h_1 * h_2 * J_new;
         if (J_new > J + 1e-12 * (1 + fabs(J))) {
+            step = timer();
             for (int i = 1; i < M; i++) {
                 for (int j = 1; j < N; j++) {
                     w[i][j] = w_old[i][j];
                     p[i][j] = w[i][j];
                 }
             }
+            rollback_time += timer() - step;
             multiply();
+            step = timer();
             J = 0;
             for (int i = 1; i < M; ++i) {
                 for (int j = 1; j < N; ++j) {
@@ -138,6 +157,7 @@ int main() {
                     J += (B[i][j] + r[i][j]) * w[i][j];
                 }
             }
+            restart_time += timer() - step;
             J = -0.5 * h_1 * h_2 * J;
             rz = dot(r, z);
             norm_delta_w = norm_delta_w_old;
@@ -149,10 +169,12 @@ int main() {
         success = norm_delta_w < delta || rz_new == 0;
         if (success) break;
         double beta = rz_new / rz;
+        step = timer();
         for (int i = 1; i < M; ++i) 
             for (int j = 1; j < N; ++j) {
                 p[i][j] = z[i][j] + beta * p[i][j];
             }
+        direction_time += timer() - step;
         rz = rz_new;
     }
 
@@ -164,6 +186,19 @@ int main() {
     cout << setprecision(10);
     cout << "Iterations: " << iterations << '\n';
     cout << "Time: " << seconds << '\n';
+    cout.flush();
+    double finish = timer();
+    cout << "Total time: " << finish - total_start << '\n';
+    cout << "Initialization time: " << start - total_start << '\n';
+    cout << "Finalization time: " << finish - end << '\n';
+    cout << "Grid coefficients: " << grid_time << '\n';
+    cout << "Initial vectors: " << vectors_time << '\n';
+    cout << "Multiply: " << multiply_time << '\n';
+    cout << "Dot: " << dot_time << '\n';
+    cout << "Update: " << update_time << '\n';
+    cout << "Direction: " << direction_time << '\n';
+    cout << "Rollback: " << rollback_time << '\n';
+    cout << "Restart: " << restart_time << '\n';
 
     if (success) 
         return 0;

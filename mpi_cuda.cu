@@ -4,7 +4,19 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <time.h>
 #include <vector>
+
+enum { INITIALIZATION, SOLVE, CHECK_RESIDUAL, SAVE_FIELD, GPU_CLEANUP,
+       COEFFICIENTS, MULTIPLY, UPDATE, DIRECTION, RESTART, DOT_PARTS, SUM_PARTS, RESIDUAL,
+       TO_GPU, FROM_GPU, HALO, COLLECTIVES, TIME_COUNT };
+double times[TIME_COUNT] = {};
+
+double timer() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
 
 __global__ void coefficients(int M, int N, int rows, int cols, int first, bool split_y,
                              double h_1, double h_2, double epsilon,
@@ -136,8 +148,15 @@ void check_cuda(cudaError_t error) {
     }
 }
 
+void finish_kernel(int stage, double start) {
+    check_cuda(cudaGetLastError());
+    check_cuda(cudaDeviceSynchronize());
+    times[stage] += timer() - start;
+}
+
 double sum_gpu(double *partial, int count, double scale) {
     int threads = 128;
+    double start = timer();
     do {
         int parts = (count - 1) / 32 + 1;
         int blocks = (parts - 1) / threads + 1;
@@ -145,24 +164,32 @@ double sum_gpu(double *partial, int count, double scale) {
         check_cuda(cudaGetLastError());
         count = parts;
     } while (count > 1);
+    check_cuda(cudaDeviceSynchronize());
+    times[SUM_PARTS] += timer() - start;
 
     double result;
+    start = timer();
     check_cuda(cudaMemcpy(&result, partial, sizeof(double), cudaMemcpyDeviceToHost));
+    times[FROM_GPU] += timer() - start;
     return result;
 }
 
 double dot_gpu(const double *u, const double *v, int nodes, int cols, double area, double *partial) {
     double local = 0;
+    double start;
     if (nodes > 0) {
         int threads = 128;
         int count = (nodes - 1) / 32 + 1;
         int blocks = (count - 1) / threads + 1;
+        start = timer();
         dot_parts<<<blocks, threads>>>(u, v, nodes, cols, partial, count);
-        check_cuda(cudaGetLastError());
+        finish_kernel(DOT_PARTS, start);
         local = sum_gpu(partial, count, area);
     }
     double total;
+    start = timer();
     MPI_Allreduce(&local, &total, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    times[COLLECTIVES] += timer() - start;
     return total;
 }
 
@@ -175,14 +202,22 @@ void exchange(double *v, int rows, int cols, int rank, int active, double *send,
         if (neighbor < 0 || neighbor >= active) continue;
         int send_row = (side == -1) ? 1 : rows;
         int recv_row = (side == -1) ? 0 : rows + 1;
+        double start = timer();
         check_cuda(cudaMemcpy(send, v + send_row * stride + 1, bytes, cudaMemcpyDeviceToHost));
+        times[FROM_GPU] += timer() - start;
+        start = timer();
         MPI_Sendrecv(send, cols, MPI_DOUBLE, neighbor, 0,
                      recv, cols, MPI_DOUBLE, neighbor, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        times[HALO] += timer() - start;
+        start = timer();
         check_cuda(cudaMemcpy(v + recv_row * stride + 1, recv, bytes, cudaMemcpyHostToDevice));
+        check_cuda(cudaDeviceSynchronize());
+        times[TO_GPU] += timer() - start;
     }
 }
 
 int main(int argc, char **argv) {
+    double program_start = timer();
     MPI_Init(&argc, &argv);
 
     int rank, size;
@@ -215,8 +250,10 @@ int main(int argc, char **argv) {
             MPI_Abort(MPI_COMM_WORLD, 1);
         }
     }
+    double start = timer();
     MPI_Bcast(&M, 1, MPI_INT, 0, MPI_COMM_WORLD);
     MPI_Bcast(&N, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    times[COLLECTIVES] += timer() - start;
 
     double h_1 = 6.0 / M;
     double h_2 = 6.0 / N;
@@ -253,9 +290,15 @@ int main(int argc, char **argv) {
 
     int threads = 128;
     int blocks = (cells - 1) / threads + 1;
+    start = timer();
     coefficients<<<blocks, threads>>>(M, N, rows, cols, first, split_y, h_1, h_2, epsilon,
                                       D, B, w, r, z, p);
-    check_cuda(cudaGetLastError());
+    finish_kernel(COEFFICIENTS, start);
+    start = timer();
+    MPI_Barrier(MPI_COMM_WORLD);
+    times[COLLECTIVES] += timer() - start;
+    double solve_start = timer();
+    times[INITIALIZATION] = solve_start - program_start;
 
     double area = h_1 * h_2;
     double rz = dot_gpu(r, z, nodes, cols, area, partial);
@@ -266,16 +309,18 @@ int main(int argc, char **argv) {
 
     while (!success && iterations < interior) {
         exchange(p, rows, cols, rank, active, &send[0], &recv[0]);
+        start = timer();
         multiply<<<blocks, threads>>>(rows, cols, dx, dy, h_1, h_2, D, p, A_p);
-        check_cuda(cudaGetLastError());
+        finish_kernel(MULTIPLY, start);
         double Ap_p = dot_gpu(A_p, p, nodes, cols, area, partial);
         if (!(Ap_p > 0) || !isfinite(Ap_p)) {
             fprintf(stderr, "Invalid (Ap,p)\n");
             break;
         }
         double alpha = rz / Ap_p;
+        start = timer();
         update<<<blocks, threads>>>(cells, alpha, D, p, A_p, w, w_old, r, z);
-        check_cuda(cudaGetLastError());
+        finish_kernel(UPDATE, start);
         iterations++;
 
         double norm_delta_w = fabs(alpha) * sqrt(dot_gpu(p, p, nodes, cols, area, partial));
@@ -285,10 +330,12 @@ int main(int argc, char **argv) {
 
         if (J_new > J + 1e-12 * (1 + fabs(J))) {
             exchange(w_old, rows, cols, rank, active, &send[0], &recv[0]);
+            start = timer();
             multiply<<<blocks, threads>>>(rows, cols, dx, dy, h_1, h_2, D, w_old, A_p);
-            check_cuda(cudaGetLastError());
+            finish_kernel(MULTIPLY, start);
+            start = timer();
             restart<<<blocks, threads>>>(cells, D, B, A_p, w_old, w, r, z, p);
-            check_cuda(cudaGetLastError());
+            finish_kernel(RESTART, start);
             rz = dot_gpu(r, z, nodes, cols, area, partial);
             Bw = dot_gpu(B, w, nodes, cols, area, partial);
             rw = dot_gpu(r, w, nodes, cols, area, partial);
@@ -302,31 +349,37 @@ int main(int argc, char **argv) {
         success = (norm_delta_w < 1e-8 || rz_new == 0);
         if (success) break;
         double beta = rz_new / rz;
+        start = timer();
         direction<<<blocks, threads>>>(cells, D, z, beta, p);
-        check_cuda(cudaGetLastError());
+        finish_kernel(DIRECTION, start);
         rz = rz_new;
     }
 
+    double residual_start = timer();
+    times[SOLVE] = residual_start - solve_start;
     exchange(w, rows, cols, rank, active, &send[0], &recv[0]);
+    start = timer();
     multiply<<<blocks, threads>>>(rows, cols, dx, dy, h_1, h_2, D, w, A_p);
-    check_cuda(cudaGetLastError());
+    finish_kernel(MULTIPLY, start);
+    start = timer();
     residual<<<blocks, threads>>>(cells, B, A_p);
-    check_cuda(cudaGetLastError());
+    finish_kernel(RESIDUAL, start);
     double local_residual = sum_gpu(A_p, cells, 1.0);
     double total_residual = 0;
+    start = timer();
     MPI_Reduce(&local_residual, &total_residual, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    if (rank == 0) {
-        printf("Iterations: %d\n", iterations);
-        printf("Mean residual: %.10g\n", total_residual / interior);
-        if (!success) fprintf(stderr, "Solver did not converge\n");
-    }
+    times[COLLECTIVES] += timer() - start;
+    times[CHECK_RESIDUAL] = timer() - residual_start;
 
     if (argc == 2) {
+        double save_start = timer();
         std::vector<double> strip(std::max(nodes, 1));
         size_t row_bytes = cols * sizeof(double);
         if (rows > 0) {
+            start = timer();
             check_cuda(cudaMemcpy2D(&strip[0], row_bytes, w + stride + 1, stride * sizeof(double),
                                     row_bytes, rows, cudaMemcpyDeviceToHost));
+            times[FROM_GPU] += timer() - start;
         }
         std::vector<int> counts(size), offsets(size);
         for (int who = 0; who < size; ++who) {
@@ -335,8 +388,10 @@ int main(int argc, char **argv) {
         }
         std::vector<double> field;
         if (rank == 0) field.resize(interior);
+        start = timer();
         MPI_Gatherv(&strip[0], nodes, MPI_DOUBLE, rank == 0 ? &field[0] : 0,
                     &counts[0], &offsets[0], MPI_DOUBLE, 0, MPI_COMM_WORLD);
+        times[COLLECTIVES] += timer() - start;
 
         if (rank == 0) {
             FILE *file = fopen(argv[1], "w");
@@ -355,8 +410,10 @@ int main(int argc, char **argv) {
                 MPI_Abort(MPI_COMM_WORLD, 1);
             }
         }
+        times[SAVE_FIELD] = timer() - save_start;
     }
 
+    double cleanup_start = timer();
     check_cuda(cudaFree(partial));
     check_cuda(cudaFree(A_p));
     check_cuda(cudaFree(p));
@@ -366,8 +423,30 @@ int main(int argc, char **argv) {
     check_cuda(cudaFree(w));
     check_cuda(cudaFree(B));
     check_cuda(cudaFree(D));
+    times[GPU_CLEANUP] = timer() - cleanup_start;
 
+    double max_time[TIME_COUNT];
+    MPI_Reduce(times, max_time, TIME_COUNT, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    double finalize_start = timer();
     MPI_Finalize();
+    double end = timer();
+    if (rank == 0) {
+        printf("Iterations: %d\n", iterations);
+        printf("Mean residual: %.10g\n", total_residual / interior);
+        if (!success) fprintf(stderr, "Solver did not converge\n");
+        printf("Total time (rank 0): %.10g\n", end - program_start);
+        printf("Finalization time (rank 0): %.10g\n", end - cleanup_start);
+        printf("MPI_Finalize time (rank 0): %.10g\n", end - finalize_start);
+        const char *names[TIME_COUNT] = {
+            "Initialization time", "Time", "Residual check time", "Field output time", "GPU cleanup time",
+            "GPU coefficients", "GPU multiply", "GPU update", "GPU direction", "GPU restart",
+            "GPU dot parts", "GPU sum parts", "GPU residual", "Copy host to GPU", "Copy GPU to host",
+            "MPI halo exchange", "MPI collectives"
+        };
+        for (int i = 0; i < TIME_COUNT; ++i) {
+            printf("%s: %.10g\n", names[i], max_time[i]);
+        }
+    }
 
     if (!success) return 1;
     return 0;
